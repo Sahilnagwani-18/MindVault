@@ -1,0 +1,177 @@
+import axios from 'axios'
+
+const BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+
+const api = axios.create({
+  baseURL: BASE,
+  timeout: 180000,
+  headers: { 'Content-Type': 'application/json' },
+})
+
+async function getToken(): Promise<string | null> {
+  if (typeof window === 'undefined') return null
+  const { getSupabase } = await import('./supabase')
+  const { data: { session } } = await getSupabase().auth.getSession()
+  return session?.access_token || null
+}
+
+api.interceptors.request.use(async (config) => {
+  const token = await getToken()
+  if (token) config.headers['Authorization'] = `Bearer ${token}`
+  return config
+})
+
+export async function uploadDocument(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  const token = await getToken()
+  const res = await axios.post(`${BASE}/upload`, form, {
+    headers: {
+      'Content-Type': 'multipart/form-data',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    timeout: 180000
+  })
+  return res.data
+}
+
+export async function queryKnowledge(question: string, sessionId: string, mode: string, documentIds: string[] = []) {
+  const res = await api.post('/query', { question, session_id: sessionId, mode, document_ids: documentIds })
+  return res.data
+}
+
+export async function queryWithAttachment(question: string, sessionId: string, mode: string, documentIds: string[], file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('question', question)
+  form.append('session_id', sessionId)
+  form.append('mode', mode)
+  form.append('document_ids', JSON.stringify(documentIds))
+  const token = await getToken()
+  const res = await axios.post(`${BASE}/query-with-attachment`, form, {
+    headers: {
+      'Content-Type': 'multipart/form-data',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    timeout: 180000
+  })
+  return res.data
+}
+
+export async function getDocuments() {
+  const res = await api.get('/documents')
+  return res.data
+}
+
+export async function exportSession(sessionId: string) {
+  const res = await api.post('/export', { session_id: sessionId, format: 'markdown' })
+  return res.data
+}
+
+export async function exportSessionPDF(sessionId: string): Promise<Blob> {
+  const res = await api.post('/export', { session_id: sessionId, format: 'pdf' }, {
+    responseType: 'blob'
+  })
+  return res.data
+}
+
+export async function getGraphTopic(topic: string) {
+  const res = await api.get(`/graph/${encodeURIComponent(topic)}`)
+  return res.data
+}
+
+export async function getFullGraph() {
+  const res = await api.get('/graph')
+  return res.data
+}
+
+export async function clearSession(sessionId: string) {
+  const res = await api.delete(`/sessions/${sessionId}/messages`)
+  return res.data
+}
+export async function listSessions() {
+  const res = await api.get('/sessions')
+  return res.data
+}
+
+export async function createSession() {
+  const res = await api.post('/sessions')
+  return res.data  // { session_id, name }
+}
+
+export async function renameSession(sessionId: string, name: string) {
+  const res = await api.patch(`/sessions/${sessionId}/rename`, { name })
+  return res.data
+}
+
+export async function deleteSession(sessionId: string) {
+  const res = await api.delete(`/sessions/${sessionId}`)
+  return res.data
+}
+
+export async function getSessionHistory(sessionId: string) {
+  const res = await api.get(`/sessions/${sessionId}/history`)
+  return res.data  // { history: [{role, content, timestamp}] }
+}
+export async function shareSession(sessionId: string) {
+  const res = await api.post(`/sessions/${sessionId}/share`)
+  return res.data  // { share_url, token }
+}
+
+export async function unshareSession(sessionId: string) {
+  const res = await api.delete(`/sessions/${sessionId}/share`)
+  return res.data
+}
+
+export async function getSharedSession(token: string) {
+  const res = await axios.get(`${BASE}/share/${token}`)
+  return res.data  // { name, created_at, messages }
+}
+
+// Streaming query via SSE
+export function streamQuery(
+  question: string, sessionId: string, mode: string,
+  documentIds: string[], token: string,
+  onMeta: (meta: any) => void,
+  onToken: (text: string) => void,
+  onDone: (data: any) => void,
+  onError: (err: string) => void
+): () => void {
+  const controller = new AbortController()
+
+  fetch(`${BASE}/query/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ question, session_id: sessionId, mode, document_ids: documentIds }),
+    signal: controller.signal,
+  }).then(async (res) => {
+    if (!res.ok) { onError(`HTTP ${res.status}`); return }
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue
+        const json = line.slice(6).trim()
+        if (!json) continue
+        try {
+          const evt = JSON.parse(json)
+          if (evt.type === 'meta')  onMeta(evt)
+          else if (evt.type === 'token') onToken(evt.text)
+          else if (evt.type === 'done')  onDone(evt)
+          else if (evt.type === 'error') onError(evt.message)
+        } catch {}
+      }
+    }
+  }).catch((err) => {
+    if (err.name !== 'AbortError') onError(String(err))
+  })
+
+  return () => controller.abort()
+}

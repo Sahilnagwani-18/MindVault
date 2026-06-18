@@ -1,0 +1,23 @@
+backend/.env
+backend/data/
+backend/vectorstore1/
+backend/rag/__pycache__/
+**/__pycache__/
+*.pyc
+
+# Python virtual environments are machine-specific
+.venv/
+venv/
+env/
+mindvault/
+backend/eval_env/
+
+frontend/node_modules/
+frontend/.next/
+.env
+.env.*
+**/.env
+**/.env.*
+
+# next build
+.next/
